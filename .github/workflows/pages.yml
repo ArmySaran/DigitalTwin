@@ -1,0 +1,65 @@
+name: Deploy site to Pages
+
+# Publishes the portfolio (root files as committed) plus a built copy of the
+# three.js starter at /starter/. The starter's source needs a Vite build: served
+# as-is, its bare `import 'three'` cannot load in a browser.
+# Requires Settings → Pages → Source: "GitHub Actions".
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ['starter/**', '.github/workflows/pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: starter/package-lock.json
+      - name: Test and build the starter
+        working-directory: starter
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build
+      - name: Assemble the site
+        run: |
+          mkdir -p _site
+          # Tracked files only, minus sources and tooling that aren't part of the site.
+          git ls-files -z \
+            | grep -zvE '^(\.github/|starter/|tools/|package(-lock)?\.json$|\.gitignore$)' \
+            | xargs -0 cp --parents -t _site
+          cp -r starter/dist _site/starter
+          touch _site/.nojekyll
+          find _site -type f | sort
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
