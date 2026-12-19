@@ -15,6 +15,10 @@ npm test         # simulation tests (node:test, no browser)
 npm run build    # static files in dist/ (relative paths, works on GitHub Pages)
 ```
 
+The repository's Pages workflow (`.github/workflows/pages.yml`) runs the tests, builds this
+starter and publishes it at `/starter/` next to the portfolio. Opening `index.html` without a
+build doesn't work: the browser can't resolve `import 'three'`.
+
 ## Architecture
 
 ```
