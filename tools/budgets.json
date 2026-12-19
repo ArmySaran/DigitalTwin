@@ -4,9 +4,13 @@
       "width": 1280,
       "height": 720
     },
-    "minSettleMs": 2000,
-    "maxSettleMs": 15000,
-    "frames": 30
+    "deviceScaleFactor": 0.5,
+    "stepMs": 50,
+    "seed": 1,
+    "minSettleFrames": 40,
+    "maxSettleFrames": 300,
+    "windowFrames": 8,
+    "frames": 20
   },
   "defaults": {
     "drawCalls": 300,
@@ -85,8 +89,8 @@
       "texMB": 95
     },
     "workinst": {
-      "drawCalls": 100,
-      "triangles": 27000,
+      "drawCalls": 85,
+      "triangles": 25000,
       "texMB": 100
     },
     "training": {
@@ -116,7 +120,7 @@
     },
     "traffic": {
       "drawCalls": 55,
-      "triangles": 85000,
+      "triangles": 84000,
       "texMB": 95
     },
     "handling": {
@@ -147,7 +151,8 @@
   },
   "leak": {
     "cycles": 2,
-    "dwellMs": 1200,
+    "minVisitFrames": 10,
+    "windowFrames": 4,
     "maxObjectDelta": 0,
     "maxTexMBDelta": 0.5,
     "maxHeapMBPerSwap": 0.25,

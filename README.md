@@ -9,12 +9,17 @@
   texture + renderbuffer memory. Measured at the WebGL API, so it works on the minified build.
   The gate waits for entrance animations to finish and holds full quality (it blocks the
   automatic low-power switch, which always fires on CPU rendering).
-- **Leaks:** after one warm-up cycle through all scenes, two more cycles must leave live
-  WebGL objects, texture memory and live contexts unchanged, and JS heap growth under
-  0.25 MB per scene switch.
+- **Leaks:** after one warm-up cycle through all scenes, two more cycles. In contexts that
+  stay alive throughout, a WebGL object count or texture memory that grows on every cycle
+  fails. Live contexts are capped at 3, and JS heap growth at 0.25 MB per scene switch.
+- **Same result on any machine:** the page runs on a virtual clock (`performance.now`,
+  `Date.now`, animation frames and timers advance 50 ms per rendered frame), `Math.random`
+  is seeded, and shaders compile synchronously. A slow CI runner renders exactly the same
+  frames as a fast laptop.
 
 Frame time is reported, not gated: CI renders on SwiftShader (CPU), so milliseconds there
-don't reflect a real GPU.
+don't reflect a real GPU. The gate renders at half resolution to keep CI fast; draw calls,
+triangles and texture memory don't depend on resolution.
 
 After an intended change to a scene, re-baseline with `npm run gate:update` and review the
 diff of `tools/budgets.json` (budgets are the measured value plus 15%; texture memory plus 10%).

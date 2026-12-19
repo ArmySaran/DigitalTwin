@@ -8,8 +8,19 @@
 //      samples rendered frames, and checks draw calls, triangles and texture
 //      memory against tools/budgets.json. Offscreen (shadow / render-target)
 //      triangle share is reported only.
-//   2. Leak pass: one warm-up cycle through all scenes, then N more; live WebGL
-//      objects, texture memory, live contexts and JS heap must not grow.
+//   2. Leak pass: one warm-up cycle through all scenes, then N more. In contexts
+//      that stay alive across every cycle, a WebGL object count or texture memory
+//      fails if it grows on every cycle (a one-off step, e.g. lazy init on a second
+//      visit, is not a leak). Contexts that come and go (the app caches some scenes
+//      and force-loses the rest) free their objects with them; they are bounded by
+//      the live-context ceiling instead. JS heap growth per switch is capped too.
+//
+// Time is virtual: performance.now(), Date.now(), rAF timestamps, setTimeout,
+// setInterval and requestIdleCallback all run on a clock that advances by a fixed
+// step per rendered frame, Math.random is seeded, and parallel shader compile is
+// hidden so scene builds never wait on real GPU time. Every machine then
+// renders the same frames, so a slow CI runner measures the same animation states
+// as a fast laptop. Waits are counted in frames, not milliseconds.
 //
 // Frame time is reported but not gated: CI renders on SwiftShader (CPU), so
 // milliseconds there say nothing about a real GPU. Counts and memory do.
@@ -36,13 +47,62 @@ const outPath = path.resolve(arg('out', 'budget-report.json'));
 const cycles = Number(arg('cycles', budgets.leak.cycles));
 const only = arg('only', '') ? arg('only').split(',') : null;
 
-const { minSettleMs, maxSettleMs } = budgets.sampling;
-const SAMPLE_FRAMES = budgets.sampling.frames;
+const { stepMs, seed, minSettleFrames, maxSettleFrames, windowFrames, frames: SAMPLE_FRAMES } = budgets.sampling;
 
 // ---------------------------------------------------------------- in-page probe
-// Wraps WebGL entry points once, before any app code runs.
-function installProbe() {
-  const G = (window.__gate = { recs: [], autoLowPower: 0 });
+// Runs before any app code: installs the virtual clock and seeded random, and
+// wraps WebGL entry points.
+function installProbe({ stepMs, seed }) {
+  const G = (window.__gate = { recs: [], autoLowPower: 0, frame: 0 });
+
+  // Virtual clock. Our rAF loop is registered first, so it runs first in every
+  // frame and advances time before the app's callbacks read it.
+  const realNow = performance.now.bind(performance);
+  const raf = window.requestAnimationFrame.bind(window);
+  let vt = realNow();
+  const dateOffset = Date.now() - vt;
+  performance.now = () => vt;
+  Date.now = () => Math.floor(dateOffset + vt);
+  // Virtual timers: fire from our first-in-frame callback in due order (ties in
+  // creation order). Timers created or re-armed during a pass wait for the next frame.
+  const timers = new Map();
+  let nextId = 1;
+  const add = (cb, ms, args, every) => {
+    const id = nextId++;
+    timers.set(id, { due: vt + Math.max(0, Number(ms) || 0), fn: typeof cb === 'function' ? () => cb(...args) : () => {}, every });
+    return id;
+  };
+  window.setTimeout = (cb, ms, ...args) => add(cb, ms, args, 0);
+  window.setInterval = (cb, ms, ...args) => add(cb, ms, args, Math.max(1, Number(ms) || 0));
+  window.clearTimeout = window.clearInterval = (id) => { timers.delete(id); };
+  window.requestIdleCallback = (cb) => add(cb, 0, [{ didTimeout: false, timeRemaining: () => 10 }], 0);
+  window.cancelIdleCallback = window.clearTimeout;
+  const runTimers = () => {
+    const limit = nextId, ran = new Set();
+    for (;;) {
+      let pick = null;
+      for (const [id, t] of timers) if (id < limit && !ran.has(id) && t.due <= vt && (!pick || t.due < pick[1].due)) pick = [id, t];
+      if (!pick) return;
+      const [id, t] = pick;
+      ran.add(id);
+      if (t.every) t.due += t.every; else timers.delete(id);
+      try { t.fn(); } catch (e) { queueMicrotask(() => { throw e; }); }
+    }
+  };
+  const tick = () => { vt += stepMs; G.frame++; raf(tick); runTimers(); };
+  raf(tick);
+  window.requestAnimationFrame = (cb) => raf(() => cb(vt));
+  G.frames = (n) => new Promise((resolve) => { const end = G.frame + n; const f = () => (G.frame >= end ? resolve() : raf(f)); raf(f); });
+
+  // Seeded Math.random (mulberry32).
+  let rs = seed >>> 0;
+  Math.random = () => {
+    rs = (rs + 0x6d2b79f5) | 0;
+    let t = Math.imul(rs ^ (rs >>> 15), 1 | rs);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
   const recOf = new WeakMap();
   const KINDS = ['Buffer', 'Texture', 'Program', 'Shader', 'Framebuffer', 'Renderbuffer', 'VertexArray'];
   const deleted = new WeakSet();
@@ -60,7 +120,7 @@ function installProbe() {
   const rec = (gl) => {
     let r = recOf.get(gl);
     if (!r) {
-      r = { gl: new WeakRef(gl), draws: 0, tris: 0, offTris: 0, drawFb: null, unit: 0, bound: {}, rb: null,
+      r = { id: G.recs.length, gl: new WeakRef(gl), draws: 0, tris: 0, offTris: 0, drawFb: null, unit: 0, bound: {}, rb: null,
             live: Object.fromEntries(KINDS.map((k) => [k, 0])), texBytes: 0, rbBytes: 0 };
       recOf.set(gl, r);
       G.recs.push(r);
@@ -151,6 +211,12 @@ function installProbe() {
     };
     wrap(P, 'renderbufferStorage', (gl, [, f, w, h]) => rbStore(gl, f, w, h, 1));
     wrap(P, 'renderbufferStorageMultisample', (gl, [, s, f, w, h]) => rbStore(gl, f, w, h, s));
+    // Hide parallel shader compile: its completion follows real GPU time, which
+    // would make async scene builds finish on different frames on different machines.
+    // Without it three.js compiles synchronously.
+    const getExt = P.getExtension, getSupported = P.getSupportedExtensions;
+    P.getExtension = function (name) { return name === 'KHR_parallel_shader_compile' ? null : getExt.call(this, name); };
+    P.getSupportedExtensions = function () { return (getSupported.call(this) || []).filter((n) => n !== 'KHR_parallel_shader_compile'); };
     // three.js BatchedMesh uses WEBGL_multi_draw: count each multi-draw as one call.
     wrap(P, 'getExtension', (gl, [name], ext) => {
       if (name !== 'WEBGL_multi_draw' || !ext || ext.__gate) return;
@@ -180,6 +246,7 @@ function installProbe() {
       contextsAttached: G.recs.filter(attached).length,
       objects,
       texMB: +(live.reduce((s, r) => s + r.texBytes + r.rbBytes, 0) / 2 ** 20).toFixed(2),
+      perContext: live.map((r) => ({ id: r.id, objects: { ...r.live }, texMB: (r.texBytes + r.rbBytes) / 2 ** 20 })),
       heapMB: performance.memory ? +(performance.memory.usedJSHeapSize / 2 ** 20).toFixed(2) : null,
     };
   };
@@ -189,9 +256,9 @@ function installProbe() {
   G.sample = (n) => new Promise((resolve) => {
     const snap = () => G.recs.filter(attached).reduce((s, r) => ({ d: s.d + r.draws, t: s.t + r.tris, o: s.o + r.offTris }), { d: 0, t: 0, o: 0 });
     const frames = [];
-    let prev = snap(), prevT = performance.now(), idle = 0;
+    let prev = snap(), prevT = realNow(), idle = 0;
     const step = () => {
-      const cur = snap(), now = performance.now();
+      const cur = snap(), now = realNow();
       const f = { draws: cur.d - prev.d, tris: cur.t - prev.t, off: cur.o - prev.o, ms: now - prevT };
       prev = cur; prevT = now;
       if (f.draws > 0) frames.push(f); else idle++;
@@ -212,6 +279,37 @@ function installProbe() {
   }, true);
 }
 
+// App-specific navigation, plus switch/settle/sample run entirely in the page so
+// the sample always starts on the same frame (no Node round-trips in between).
+function installNav() {
+  const G = window.__gate;
+  G.go = async (t) => {
+    if (t.hash) { location.hash = t.hash; return; }
+    if (location.hash !== '#3') { location.hash = '#3'; await G.frames(5); }
+    document.querySelector(`section[data-id="gallery"] button[data-scene="${t.scene}"]`).click();
+  };
+  // Wait out entrance animations: after a minimum, sample short windows until two
+  // in a row have the same peak draw-call count (or give up at maxSettle).
+  G.settle = async (o) => {
+    const f0 = G.frame;
+    await G.frames(o.minSettleFrames);
+    let prev = -1;
+    for (;;) {
+      const w = await G.sample(o.windowFrames);
+      const peak = Math.max(0, ...w.map((x) => x.draws));
+      if (peak > 0 && peak === prev) return { settledFrames: G.frame - f0, stable: true };
+      if (G.frame - f0 >= o.maxSettleFrames) return { settledFrames: G.frame - f0, stable: false };
+      prev = peak;
+    }
+  };
+  G.measure = async (t, o) => {
+    await G.go(t);
+    const st = await G.settle(o);
+    return { ...st, frames: await G.sample(o.frames) };
+  };
+  G.visit = async (t, o) => { await G.go(t); return G.settle(o); };
+}
+
 // ---------------------------------------------------------------- helpers
 const median = (xs) => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[s.length >> 1] : 0; };
 const p95 = (xs) => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[Math.min(s.length - 1, Math.floor(s.length * 0.95))] : 0; };
@@ -229,20 +327,9 @@ function summarize(frames) {
   };
 }
 
-// Wait out entrance animations: after a minimum, sample short windows until two
-// in a row have the same peak draw-call count (or give up at maxSettleMs).
-async function settle(page) {
-  const t0 = Date.now();
-  await page.waitForTimeout(minSettleMs);
-  let prev = -1;
-  while (Date.now() - t0 < maxSettleMs) {
-    const f = await page.evaluate(() => window.__gate.sample(10));
-    const peak = Math.max(0, ...f.map((x) => x.draws));
-    if (peak > 0 && peak === prev) return { settledMs: Date.now() - t0, stable: true };
-    prev = peak;
-  }
-  return { settledMs: Date.now() - t0, stable: false };
-}
+const frames = (page, n) => page.evaluate((k) => window.__gate.frames(k), n);
+const settleOpts = { minSettleFrames, maxSettleFrames, windowFrames, frames: SAMPLE_FRAMES };
+const visitOpts = { minSettleFrames: budgets.leak.minVisitFrames, windowFrames: budgets.leak.windowFrames, maxSettleFrames };
 
 async function gc(page) {
   await page.evaluate(() => { window.gc?.(); });
@@ -250,29 +337,21 @@ async function gc(page) {
   await page.evaluate(() => { window.gc?.(); });
 }
 
-async function gotoScene(page, s) {
-  if (s.hash) {
-    await page.evaluate((h) => { location.hash = h; }, s.hash);
-  } else {
-    await page.evaluate((h) => { if (location.hash !== '#3') location.hash = '#3'; }, null);
-    await page.waitForTimeout(300);
-    await page.evaluate((id) => document.querySelector(`section[data-id="gallery"] button[data-scene="${id}"]`).click(), s.scene);
-  }
-}
 
 // ---------------------------------------------------------------- main
 (async () => {
   const browser = await chromium.launch({
     args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--js-flags=--expose-gc', '--enable-precise-memory-info'],
   });
-  const page = await browser.newPage({ viewport: budgets.sampling.viewport, deviceScaleFactor: 1 });
+  const page = await browser.newPage({ viewport: budgets.sampling.viewport, deviceScaleFactor: budgets.sampling.deviceScaleFactor });
   const pageErrors = [];
   page.on('pageerror', (e) => pageErrors.push(String(e).slice(0, 200)));
   page.on('console', (m) => { if (/too many active webgl contexts|context lost/i.test(m.text())) pageErrors.push(m.text().slice(0, 200)); });
   await page.route(/^https?:/, (r) => r.abort()); // no network: analytics and any remote fetch are out of scope
-  await page.addInitScript(installProbe);
+  await page.addInitScript(installProbe, { stepMs, seed });
+  await page.addInitScript(installNav);
   await page.goto(`file://${htmlPath}#1`);
-  await page.waitForTimeout(1000);
+  await frames(page, 20);
 
   const gallery = await page.evaluate(() =>
     [...new Set([...document.querySelectorAll('section[data-id="gallery"] button[data-scene]')].map((b) => b.dataset.scene))]);
@@ -290,10 +369,9 @@ async function gotoScene(page, s) {
 
   // ---- pass 1: per-scene budgets
   for (const s of scenes) {
-    await gotoScene(page, s);
-    const st = await settle(page);
-    const frames = await page.evaluate((n) => window.__gate.sample(n), SAMPLE_FRAMES);
-    const m = { scene: s.id, ...st, ...summarize(frames), texMB: (await page.evaluate(() => window.__gate.census())).texMB };
+    const { frames: sampled, ...st } = await page.evaluate(([t, o]) => window.__gate.measure(t, o), [s, settleOpts]);
+    await gc(page); // let the previous scene's context be collected before counting memory
+    const m = { scene: s.id, ...st, ...summarize(sampled), texMB: (await page.evaluate(() => window.__gate.census())).texMB };
     const lim = limitsFor(s.id);
     m.fail = [];
     if (m.frames === 0) m.fail.push('rendered no frames');
@@ -308,25 +386,42 @@ async function gotoScene(page, s) {
   // ---- pass 2: leak cycles, measured at the first scene after a warm-up cycle
   const anchor = scenes[0];
   const cycle = async () => {
-    for (const s of scenes.slice(1)) { await gotoScene(page, s); await page.waitForTimeout(budgets.leak.dwellMs); }
-    await gotoScene(page, anchor);
-    await settle(page);
+    // Every scene finishes building before the next (a scene left mid-build may or
+    // may not stay cached, which would make the census flip between cycles).
+    for (const s of scenes.slice(1)) await page.evaluate(([t, o]) => window.__gate.visit(t, o), [s, visitOpts]);
+    await page.evaluate(([t, o]) => window.__gate.visit(t, o), [anchor, settleOpts]);
     await gc(page);
     return page.evaluate(() => window.__gate.census());
   };
-  const base = await cycle();
-  const leak = { anchor: anchor.id, baseline: base, cycles: [] };
+  const censuses = [await cycle()];
+  for (let c = 1; c <= cycles; c++) censuses.push(await cycle());
+  const base = censuses[0];
+  // Contexts alive at every census; sum their objects and texture memory per census.
+  const persistent = base.perContext.map((p) => p.id).filter((id) => censuses.every((c) => c.perContext.some((p) => p.id === id)));
+  const kinds = Object.keys(base.objects);
+  const sums = censuses.map((c) => {
+    const ps = c.perContext.filter((p) => persistent.includes(p.id));
+    return { objects: Object.fromEntries(kinds.map((k) => [k, ps.reduce((s, p) => s + p.objects[k], 0)])), texMB: ps.reduce((s, p) => s + p.texMB, 0) };
+  });
+  const leak = { anchor: anchor.id, persistentContexts: persistent.length, baseline: { ...base, perContext: undefined }, cycles: [] };
   for (let c = 1; c <= cycles; c++) {
-    const now = await cycle();
-    const delta = Object.fromEntries(Object.keys(base.objects).map((k) => [k, now.objects[k] - base.objects[k]]));
-    leak.cycles.push({ cycle: c, delta, contextsLive: now.contextsLive, texMBDelta: +(now.texMB - base.texMB).toFixed(2), heapMBDelta: +(now.heapMB - base.heapMB).toFixed(2) });
-    console.log(`leak cycle ${c}: objects ${JSON.stringify(delta)}  contexts live ${now.contextsLive}  tex Δ ${(now.texMB - base.texMB).toFixed(2)} MB  heap Δ ${(now.heapMB - base.heapMB).toFixed(2)} MB`);
+    const now = censuses[c];
+    const delta = Object.fromEntries(kinds.map((k) => [k, sums[c].objects[k] - sums[0].objects[k]]));
+    const texMBDelta = +(sums[c].texMB - sums[0].texMB).toFixed(2);
+    leak.cycles.push({ cycle: c, delta, texMBDelta, contextsLive: now.contextsLive, objectsAllContexts: now.objects, heapMBDelta: +(now.heapMB - base.heapMB).toFixed(2) });
+    console.log(`leak cycle ${c}: persistent-context objects ${JSON.stringify(delta)}  tex Δ ${texMBDelta} MB  contexts live ${now.contextsLive}  heap Δ ${(now.heapMB - base.heapMB).toFixed(2)} MB`);
   }
   const L = budgets.leak;
   const last = leak.cycles[leak.cycles.length - 1];
   if (last) {
-    for (const [k, d] of Object.entries(last.delta)) if (d > L.maxObjectDelta) failures.push(`leak: ${k} +${d} after ${cycles} cycles`);
-    if (last.texMBDelta > L.maxTexMBDelta) failures.push(`leak: texture memory +${last.texMBDelta} MB`);
+    // Steps between consecutive censuses (baseline -> cycle 1 -> ... -> cycle N).
+    const steps = (get) => sums.slice(1).map((c, i) => +(get(c) - get(sums[i])).toFixed(2));
+    for (const k of kinds) {
+      const st = steps((c) => c.objects[k]);
+      if (st.every((d) => d > L.maxObjectDelta)) failures.push(`leak: ${k} grew every cycle (${st.map((d) => '+' + d).join(', ')})`);
+    }
+    const texSt = steps((c) => c.texMB);
+    if (texSt.every((d) => d > L.maxTexMBDelta)) failures.push(`leak: texture memory grew every cycle (${texSt.map((d) => '+' + d + ' MB').join(', ')})`);
     const perSwap = last.heapMBDelta / (cycles * scenes.length); // each cycle switches scene scenes.length times
     leak.heapMBPerSwap = +perSwap.toFixed(3);
     if (perSwap > L.maxHeapMBPerSwap) failures.push(`leak: JS heap +${perSwap.toFixed(3)} MB per scene switch > ${L.maxHeapMBPerSwap}`);
