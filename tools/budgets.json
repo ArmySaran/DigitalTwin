@@ -1,0 +1,161 @@
+{
+  "sampling": {
+    "viewport": {
+      "width": 1280,
+      "height": 720
+    },
+    "deviceScaleFactor": 0.5,
+    "stepMs": 50,
+    "seed": 1,
+    "minSettleFrames": 40,
+    "maxSettleFrames": 300,
+    "windowFrames": 8,
+    "frames": 20
+  },
+  "defaults": {
+    "drawCalls": 300,
+    "triangles": 800000,
+    "texMB": 200
+  },
+  "scenes": {
+    "profile": {
+      "drawCalls": 265,
+      "triangles": 70000,
+      "texMB": 50
+    },
+    "twin": {
+      "drawCalls": 325,
+      "triangles": 861000,
+      "texMB": 205
+    },
+    "command": {
+      "drawCalls": 40,
+      "triangles": 39000,
+      "texMB": 120
+    },
+    "failure": {
+      "drawCalls": 85,
+      "triangles": 43000,
+      "texMB": 100
+    },
+    "warehouse": {
+      "drawCalls": 230,
+      "triangles": 625000,
+      "texMB": 105
+    },
+    "robot": {
+      "drawCalls": 60,
+      "triangles": 51000,
+      "texMB": 95
+    },
+    "tower": {
+      "drawCalls": 35,
+      "triangles": 39000,
+      "texMB": 120
+    },
+    "network": {
+      "drawCalls": 225,
+      "triangles": 147000,
+      "texMB": 90
+    },
+    "walkthrough": {
+      "drawCalls": 35,
+      "triangles": 295000,
+      "texMB": 125
+    },
+    "vcomm": {
+      "drawCalls": 115,
+      "triangles": 57000,
+      "texMB": 95
+    },
+    "ergo": {
+      "drawCalls": 170,
+      "triangles": 51000,
+      "texMB": 95
+    },
+    "energy": {
+      "drawCalls": 40,
+      "triangles": 152000,
+      "texMB": 105
+    },
+    "scan": {
+      "drawCalls": 20,
+      "triangles": 34000,
+      "texMB": 90
+    },
+    "optrainer": {
+      "drawCalls": 110,
+      "triangles": 31000,
+      "texMB": 95
+    },
+    "workinst": {
+      "drawCalls": 85,
+      "triangles": 25000,
+      "texMB": 100
+    },
+    "training": {
+      "drawCalls": 175,
+      "triangles": 86000,
+      "texMB": 125
+    },
+    "skills": {
+      "drawCalls": 210,
+      "triangles": 134000,
+      "texMB": 125
+    },
+    "evac": {
+      "drawCalls": 60,
+      "triangles": 290000,
+      "texMB": 165
+    },
+    "loader": {
+      "drawCalls": 100,
+      "triangles": 165000,
+      "texMB": 105
+    },
+    "parts": {
+      "drawCalls": 85,
+      "triangles": 43000,
+      "texMB": 100
+    },
+    "traffic": {
+      "drawCalls": 55,
+      "triangles": 84000,
+      "texMB": 95
+    },
+    "handling": {
+      "drawCalls": 75,
+      "triangles": 49000,
+      "texMB": 115
+    },
+    "journey": {
+      "drawCalls": 70,
+      "triangles": 71000,
+      "texMB": 95
+    },
+    "yard": {
+      "drawCalls": 60,
+      "triangles": 165000,
+      "texMB": 110
+    },
+    "stacking": {
+      "drawCalls": 30,
+      "triangles": 14000,
+      "texMB": 110
+    },
+    "logistics": {
+      "drawCalls": 235,
+      "triangles": 159000,
+      "texMB": 95
+    }
+  },
+  "leak": {
+    "cycles": 2,
+    "minVisitFrames": 10,
+    "windowFrames": 4,
+    "maxObjectDelta": 0,
+    "maxTexMBDelta": 0.5,
+    "maxHeapMBPerSwap": 0.25,
+    "maxLiveContexts": 3
+  }
+}
