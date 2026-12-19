@@ -1,0 +1,11 @@
+{
+  "name": "digitaltwin",
+  "private": true,
+  "scripts": {
+    "gate": "node tools/budget-gate.cjs",
+    "gate:update": "node tools/budget-gate.cjs --update"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}
